@@ -18,6 +18,9 @@
 #include <time.h>
 
 #include "ai_interface.h"
+#if defined(HAVE_UNISTD_H) && !defined(HAVE_WINDOWS_H)
+#include "remotemonitor.h"
+#endif
 #include "atari.h"
 #include "cpu.h"
 #include "memory.h"
@@ -47,7 +50,7 @@ static int ai_server_fd = -1;
 static int ai_client_fd = -1;
 static int ai_paused = 1;  /* Start paused, waiting for AI */
 static int ai_frames_to_run = 0;
-static int ai_steps_to_run = 0;
+static int ai_frames_requested = 0;
 
 /* Debug output buffer */
 #define AI_DEBUG_BUFFER_SIZE 4096
@@ -182,11 +185,12 @@ static void screen_to_ascii(char *out, int outsize) {
 
     int lines = 0;
     int pos = 0;
+    int row, col;
     out[pos++] = '[';
 
-    for (int row = 0; row < 24 && pos < outsize - 100; row++) {
+    for (row = 0; row < 24 && pos < outsize - 100; row++) {
         out[pos++] = '"';
-        for (int col = 0; col < 40 && pos < outsize - 50; col++) {
+        for (col = 0; col < 40 && pos < outsize - 50; col++) {
             /* Sample screen at this character position */
             int sx = (col * 336 / 40) + 24;  /* 24 pixel left margin */
             int sy = (row * 192 / 24) + 24;  /* 24 pixel top margin */
@@ -232,14 +236,14 @@ static void process_command(const char *cmd) {
         }
     }
     else if (strcmp(cmd_type, "run") == 0) {
-        ai_frames_to_run = json_get_int(cmd, "frames", 1);
+        ai_frames_requested = json_get_int(cmd, "frames", 1);
+        if (ai_frames_requested < 0) ai_frames_requested = 0;
+        ai_frames_to_run = ai_frames_requested;
         ai_paused = 0;
-        /* Response sent after frames complete */
+        /* A zero frame count means run until a later pause command. */
     }
     else if (strcmp(cmd_type, "step") == 0) {
-        ai_steps_to_run = json_get_int(cmd, "instructions", 1);
-        ai_paused = 0;
-        /* Response sent after steps complete */
+        AI_SendResponse("{\"status\":\"error\",\"msg\":\"instruction stepping is available through a800mon STEP\"}");
     }
     else if (strcmp(cmd_type, "pause") == 0) {
         ai_paused = 1;
@@ -343,11 +347,12 @@ static void process_command(const char *cmd) {
     else if (strcmp(cmd_type, "peek") == 0) {
         int addr = json_get_int(cmd, "addr", 0);
         int len = json_get_int(cmd, "len", 1);
+        int i;
         if (len > 256) len = 256;  /* Limit */
 
         int pos = snprintf(ai_response, sizeof(ai_response),
             "{\"status\":\"ok\",\"addr\":%d,\"data\":[", addr);
-        for (int i = 0; i < len && pos < sizeof(ai_response) - 20; i++) {
+        for (i = 0; i < len && pos < sizeof(ai_response) - 20; i++) {
             pos += snprintf(ai_response + pos, sizeof(ai_response) - pos,
                 "%s%d", i ? "," : "", MEMORY_SafeGetByte((UWORD)(addr + i)));
         }
@@ -381,9 +386,10 @@ static void process_command(const char *cmd) {
         int end = json_get_int(cmd, "end", 0xFFFF);
         json_get_string(cmd, "path", path, sizeof(path));
         if (path[0]) {
+            int i;
             FILE *f = fopen(path, "wb");
             if (f) {
-                for (int i = start; i <= end; i++) {
+                for (i = start; i <= end; i++) {
                     UBYTE b = MEMORY_SafeGetByte((UWORD)i);
                     fwrite(&b, 1, 1, f);
                 }
@@ -495,14 +501,15 @@ static void process_command(const char *cmd) {
         AI_SendResponse("{\"status\":\"ok\"}");
     }
     else if (strcmp(cmd_type, "debug_read") == 0) {
+        int i;
         int pos = snprintf(ai_response, sizeof(ai_response),
             "{\"status\":\"ok\",\"data\":[");
-        for (int i = 0; i < ai_debug_buffer_pos && pos < sizeof(ai_response) - 100; i++) {
+        for (i = 0; i < ai_debug_buffer_pos && pos < sizeof(ai_response) - 100; i++) {
             pos += snprintf(ai_response + pos, sizeof(ai_response) - pos,
                 "%s%d", i ? "," : "", ai_debug_buffer[i]);
         }
         pos += snprintf(ai_response + pos, sizeof(ai_response) - pos, "],\"ascii\":\"");
-        for (int i = 0; i < ai_debug_buffer_pos && pos < sizeof(ai_response) - 10; i++) {
+        for (i = 0; i < ai_debug_buffer_pos && pos < sizeof(ai_response) - 10; i++) {
             UBYTE c = ai_debug_buffer[i];
             if (c >= 32 && c < 127 && c != '"' && c != '\\') {
                 ai_response[pos++] = c;
@@ -664,6 +671,7 @@ void AI_Exit(void) {
 /* Process AI commands each frame */
 void AI_Frame(void) {
     static char cmd_buf[AI_BUFFER_SIZE];
+    struct timeval wait_time;
 
     if (!AI_enabled) return;
 
@@ -675,18 +683,30 @@ void AI_Frame(void) {
         if (ai_frames_to_run == 0) {
             ai_paused = 1;
             snprintf(ai_response, sizeof(ai_response),
-                "{\"status\":\"ok\",\"frames_run\":1}");
+                "{\"status\":\"ok\",\"frames_run\":%d}", ai_frames_requested);
             AI_SendResponse(ai_response);
+            ai_frames_requested = 0;
         }
     }
 
-    /* Process commands while paused */
+    /* Service one AI command per running frame; the client socket is nonblocking. */
+    if (!ai_paused && ai_client_fd >= 0 &&
+        read_command(cmd_buf, sizeof(cmd_buf)) > 0) {
+        process_command(cmd_buf);
+    }
+
+    /* Process commands while paused; keep a800mon responsive on its own socket. */
     while (ai_paused && ai_client_fd >= 0) {
+#if defined(HAVE_UNISTD_H) && !defined(HAVE_WINDOWS_H)
+        RemoteMonitor_Poll();
+#endif
         if (read_command(cmd_buf, sizeof(cmd_buf)) > 0) {
             process_command(cmd_buf);
         } else {
             /* No command available, wait a bit */
-            usleep(1000);  /* 1ms */
+            wait_time.tv_sec = 0;
+            wait_time.tv_usec = 1000;
+            select(0, NULL, NULL, NULL, &wait_time);  /* 1ms */
         }
         check_connections();
     }
@@ -695,6 +715,10 @@ void AI_Frame(void) {
 /* Check if AI is paused */
 int AI_IsPaused(void) {
     return AI_enabled && ai_paused;
+}
+
+void AI_ResumeForRemoteMonitor(void) {
+    ai_paused = 0;
 }
 
 /* Apply AI input overrides - call AFTER INPUT_Frame */

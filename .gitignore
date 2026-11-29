@@ -42,3 +42,8 @@
 
 # VS Code
 /.vscode
+
+# Agents temp
+/REVIEW.txt
+
+__pycache__/

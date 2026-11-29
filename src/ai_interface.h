@@ -36,6 +36,9 @@ void AI_Frame(void);
 /* Check if AI is controlling (paused waiting for command) */
 int AI_IsPaused(void);
 
+/* Let an a800mon monitor request release the AI frame gate. */
+void AI_ResumeForRemoteMonitor(void);
+
 /* JSON API Commands:
  *
  * All commands are JSON objects with a "cmd" field.
